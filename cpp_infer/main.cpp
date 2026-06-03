@@ -91,6 +91,48 @@ static std::vector<std::string> candidate_font_paths() {
     };
 }
 
+static bool is_image_file(const fs::path& path) {
+    if (!path.has_extension()) {
+        return false;
+    }
+    std::string ext = path.extension().string();
+    std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) {
+        return static_cast<char>(std::tolower(c));
+    });
+    return ext == ".jpg" || ext == ".jpeg" || ext == ".png" || ext == ".bmp" || ext == ".webp";
+}
+
+static std::vector<fs::path> collect_input_images(const std::string& image_path) {
+    fs::path input(image_path);
+    std::vector<fs::path> images;
+    if (!fs::exists(input)) {
+        throw std::runtime_error("input path does not exist: " + image_path);
+    }
+
+    if (fs::is_regular_file(input)) {
+        if (!is_image_file(input)) {
+            throw std::runtime_error("input file is not a supported image: " + image_path);
+        }
+        images.push_back(input);
+        return images;
+    }
+
+    if (!fs::is_directory(input)) {
+        throw std::runtime_error("input path is neither file nor directory: " + image_path);
+    }
+
+    for (const auto& entry : fs::directory_iterator(input)) {
+        if (entry.is_regular_file() && is_image_file(entry.path())) {
+            images.push_back(entry.path());
+        }
+    }
+    std::sort(images.begin(), images.end());
+    if (images.empty()) {
+        throw std::runtime_error("no supported images found in directory: " + image_path);
+    }
+    return images;
+}
+
 static std::vector<unsigned char> read_file(const std::string& path) {
     std::ifstream file(path, std::ios::binary | std::ios::ate);
     if (!file) {
@@ -401,7 +443,7 @@ static RecResult recognize_plate(rknn_context rec_ctx, const cv::Mat& roi, const
 
 static void print_usage(const char* exe) {
     std::cout << "usage: " << exe
-              << " [--det_model path] [--rec_model path] [--image path] [--output dir] [--font path] [--conf 0.3] [--iou 0.5]"
+              << " [--det_model path] [--rec_model path] [--image file_or_dir] [--output dir] [--font path] [--conf 0.3] [--iou 0.5]"
               << std::endl;
 }
 
@@ -500,6 +542,15 @@ int main(int argc, char** argv) {
         std::cout << "font not loaded, drawing without freetype text" << std::endl;
     }
 
+    std::vector<fs::path> image_list;
+    try {
+        image_list = collect_input_images(cfg.image_path);
+    } catch (const std::exception& e) {
+        std::cerr << e.what() << std::endl;
+        return 1;
+    }
+    std::cout << "image count: " << image_list.size() << std::endl;
+
     double app_t0 = now_ms();
     double det_load_t0 = now_ms();
     std::vector<unsigned char> det_data = read_file(cfg.det_model);
@@ -532,109 +583,6 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    double image_total_t0 = now_ms();
-    double read_t0 = now_ms();
-    cv::Mat img = cv::imread(cfg.image_path);
-    double read_image_ms = now_ms() - read_t0;
-    if (img.empty()) {
-        std::cerr << "read image failed: " << cfg.image_path << std::endl;
-        rknn_destroy(det_ctx);
-        rknn_destroy(rec_ctx);
-        return 1;
-    }
-
-    double det_pre_t0 = now_ms();
-    LetterBoxInfo lb;
-    cv::Mat padded = do_letterbox(img, lb);
-    cv::Mat rgb;
-    cv::cvtColor(padded, rgb, cv::COLOR_BGR2RGB);
-    if (!rgb.isContinuous()) {
-        rgb = rgb.clone();
-    }
-    double det_preprocess_ms = now_ms() - det_pre_t0;
-
-    rknn_input input;
-    std::memset(&input, 0, sizeof(input));
-    input.index = 0;
-    input.type = RKNN_TENSOR_UINT8;
-    input.fmt = RKNN_TENSOR_NHWC;
-    input.size = rgb.total() * rgb.elemSize();
-    input.buf = rgb.data;
-    input.pass_through = 0;
-
-    double det_input_set_t0 = now_ms();
-    ret = rknn_inputs_set(det_ctx, 1, &input);
-    double det_input_set_ms = now_ms() - det_input_set_t0;
-    if (ret < 0) {
-        std::cerr << "det rknn_inputs_set failed, ret=" << ret << std::endl;
-        rknn_destroy(det_ctx);
-        rknn_destroy(rec_ctx);
-        return 1;
-    }
-
-    double det_run_t0 = now_ms();
-    ret = rknn_run(det_ctx, nullptr);
-    double det_ms = now_ms() - det_run_t0;
-    if (ret < 0) {
-        std::cerr << "det rknn_run failed, ret=" << ret << std::endl;
-        rknn_destroy(det_ctx);
-        rknn_destroy(rec_ctx);
-        return 1;
-    }
-
-    std::vector<rknn_output> det_outputs(det_io.n_output);
-    std::memset(det_outputs.data(), 0, sizeof(rknn_output) * det_io.n_output);
-    for (uint32_t i = 0; i < det_io.n_output; ++i) {
-        det_outputs[i].index = i;
-        det_outputs[i].want_float = 1;
-    }
-
-    double det_output_get_t0 = now_ms();
-    ret = rknn_outputs_get(det_ctx, det_io.n_output, det_outputs.data(), nullptr);
-    double det_output_get_ms = now_ms() - det_output_get_t0;
-    if (ret < 0) {
-        std::cerr << "det rknn_outputs_get failed, ret=" << ret << std::endl;
-        rknn_destroy(det_ctx);
-        rknn_destroy(rec_ctx);
-        return 1;
-    }
-
-    double det_post_t0 = now_ms();
-    std::vector<Detection> decoded;
-    if (det_io.n_output == 3) {
-        std::cout << "decode detect model as 3-head output" << std::endl;
-        for (uint32_t i = 0; i < det_io.n_output; ++i) {
-            float* data = static_cast<float*>(det_outputs[i].buf);
-            int ny = det_out_attrs[i].dims[2];
-            int nx = det_out_attrs[i].dims[3];
-            std::cout << "decode head " << i << " ny=" << ny << " nx=" << nx << std::endl;
-            decode_one_head(data, static_cast<int>(i), ny, nx, cfg.conf_thresh, decoded);
-        }
-    } else if (det_io.n_output == 1) {
-        float* data = static_cast<float*>(det_outputs[0].buf);
-        int dim1 = det_out_attrs[0].dims[1];
-        int dim2 = det_out_attrs[0].dims[2];
-        std::cout << "decode infer py-style output dim1=" << dim1 << " dim2=" << dim2 << std::endl;
-        decode_infer_py_style(data, dim1, dim2, cfg.conf_thresh, decoded);
-    } else {
-        std::cerr << "unsupported detect output count: " << det_io.n_output << std::endl;
-        rknn_outputs_release(det_ctx, det_io.n_output, det_outputs.data());
-        rknn_destroy(det_ctx);
-        rknn_destroy(rec_ctx);
-        return 1;
-    }
-
-    std::vector<Detection> kept = do_nms(decoded, cfg.iou_thresh);
-    for (auto& d : kept) {
-        restore_to_original(d, lb, img.cols, img.rows);
-    }
-    rknn_outputs_release(det_ctx, det_io.n_output, det_outputs.data());
-    double det_postprocess_ms = now_ms() - det_post_t0;
-
-    std::cout << "decoded before nms: " << decoded.size() << std::endl;
-    std::cout << "det count after nms: " << kept.size() << std::endl;
-
-    cv::Mat canvas = img.clone();
     std::vector<cv::Scalar> colors = {
         cv::Scalar(255, 0, 0),
         cv::Scalar(0, 255, 0),
@@ -642,85 +590,189 @@ int main(int argc, char** argv) {
         cv::Scalar(255, 255, 0)
     };
 
-    double rec_total_ms = 0.0;
-    double roi_crop_total_ms = 0.0;
-    double draw_total_ms = 0.0;
-    double roi_save_total_ms = 0.0;
+    for (size_t img_idx = 0; img_idx < image_list.size(); ++img_idx) {
+        const fs::path& image_file = image_list[img_idx];
+        std::string stem = image_file.stem().string();
+        std::cout << "[" << (img_idx + 1) << "/" << image_list.size() << "] " << image_file.string() << std::endl;
 
-    for (size_t i = 0; i < kept.size(); ++i) {
-        Detection& d = kept[i];
-        std::cout << "det[" << i << "] score=" << d.score << " cls=" << d.cls << " box=(" << d.x1 << "," << d.y1
-                  << "," << d.x2 << "," << d.y2 << ")" << std::endl;
-
-        double roi_crop_t0 = now_ms();
-        cv::Mat roi = four_point_transform(img, d.landmarks);
-        if (roi.empty()) {
-            std::cout << "roi empty, skip recognition" << std::endl;
+        double image_total_t0 = now_ms();
+        double read_t0 = now_ms();
+        cv::Mat img = cv::imread(image_file.string());
+        double read_image_ms = now_ms() - read_t0;
+        if (img.empty()) {
+            std::cerr << "read image failed: " << image_file.string() << std::endl;
             continue;
         }
-        if (d.cls == 1) {
-            roi = get_split_merge(roi);
+
+        double det_pre_t0 = now_ms();
+        LetterBoxInfo lb;
+        cv::Mat padded = do_letterbox(img, lb);
+        cv::Mat rgb;
+        cv::cvtColor(padded, rgb, cv::COLOR_BGR2RGB);
+        if (!rgb.isContinuous()) {
+            rgb = rgb.clone();
         }
-        roi_crop_total_ms += now_ms() - roi_crop_t0;
+        double det_preprocess_ms = now_ms() - det_pre_t0;
 
-        double rec_t0 = now_ms();
-        RecResult rr = recognize_plate(rec_ctx, roi, char_table);
-        double rec_ms = now_ms() - rec_t0;
-        rec_total_ms += rec_ms;
+        rknn_input input;
+        std::memset(&input, 0, sizeof(input));
+        input.index = 0;
+        input.type = RKNN_TENSOR_UINT8;
+        input.fmt = RKNN_TENSOR_NHWC;
+        input.size = rgb.total() * rgb.elemSize();
+        input.buf = rgb.data;
+        input.pass_through = 0;
 
-        std::cout << "plate[" << i << "]: " << rr.plate_no << " color=" << rr.plate_color
-                  << " rec_time=" << rec_ms << " ms score=" << d.score << std::endl;
-
-        double draw_t0 = now_ms();
-        cv::rectangle(canvas, cv::Point(static_cast<int>(d.x1), static_cast<int>(d.y1)),
-                      cv::Point(static_cast<int>(d.x2), static_cast<int>(d.y2)), cv::Scalar(255, 255, 0), 2);
-        for (int k = 0; k < 4; ++k) {
-            cv::circle(canvas, cv::Point(static_cast<int>(d.landmarks[k * 2]), static_cast<int>(d.landmarks[k * 2 + 1])),
-                       5, colors[k], -1);
+        double det_input_set_t0 = now_ms();
+        ret = rknn_inputs_set(det_ctx, 1, &input);
+        double det_input_set_ms = now_ms() - det_input_set_t0;
+        if (ret < 0) {
+            std::cerr << "det rknn_inputs_set failed, ret=" << ret << std::endl;
+            rknn_destroy(det_ctx);
+            rknn_destroy(rec_ctx);
+            return 1;
         }
 
-        std::string label = rr.plate_no + " " + rr.plate_color;
-        int text_x = static_cast<int>(d.x1);
-        int text_y = std::max(35, static_cast<int>(d.y1) - 10);
-        if (ft2) {
-            ft2->putText(canvas, label, cv::Point(text_x, text_y), 28, cv::Scalar(0, 255, 0), -1, cv::LINE_AA, true);
+        double det_run_t0 = now_ms();
+        ret = rknn_run(det_ctx, nullptr);
+        double det_ms = now_ms() - det_run_t0;
+        if (ret < 0) {
+            std::cerr << "det rknn_run failed, ret=" << ret << std::endl;
+            rknn_destroy(det_ctx);
+            rknn_destroy(rec_ctx);
+            return 1;
+        }
+
+        std::vector<rknn_output> det_outputs(det_io.n_output);
+        std::memset(det_outputs.data(), 0, sizeof(rknn_output) * det_io.n_output);
+        for (uint32_t i = 0; i < det_io.n_output; ++i) {
+            det_outputs[i].index = i;
+            det_outputs[i].want_float = 1;
+        }
+
+        double det_output_get_t0 = now_ms();
+        ret = rknn_outputs_get(det_ctx, det_io.n_output, det_outputs.data(), nullptr);
+        double det_output_get_ms = now_ms() - det_output_get_t0;
+        if (ret < 0) {
+            std::cerr << "det rknn_outputs_get failed, ret=" << ret << std::endl;
+            rknn_destroy(det_ctx);
+            rknn_destroy(rec_ctx);
+            return 1;
+        }
+
+        double det_post_t0 = now_ms();
+        std::vector<Detection> decoded;
+        if (det_io.n_output == 3) {
+            for (uint32_t i = 0; i < det_io.n_output; ++i) {
+                float* data = static_cast<float*>(det_outputs[i].buf);
+                int ny = det_out_attrs[i].dims[2];
+                int nx = det_out_attrs[i].dims[3];
+                decode_one_head(data, static_cast<int>(i), ny, nx, cfg.conf_thresh, decoded);
+            }
+        } else if (det_io.n_output == 1) {
+            float* data = static_cast<float*>(det_outputs[0].buf);
+            int dim1 = det_out_attrs[0].dims[1];
+            int dim2 = det_out_attrs[0].dims[2];
+            decode_infer_py_style(data, dim1, dim2, cfg.conf_thresh, decoded);
         } else {
-            cv::putText(canvas, label, cv::Point(text_x, text_y), cv::FONT_HERSHEY_SIMPLEX, 0.7, cv::Scalar(0, 255, 0), 2);
+            std::cerr << "unsupported detect output count: " << det_io.n_output << std::endl;
+            rknn_outputs_release(det_ctx, det_io.n_output, det_outputs.data());
+            rknn_destroy(det_ctx);
+            rknn_destroy(rec_ctx);
+            return 1;
         }
-        draw_total_ms += now_ms() - draw_t0;
 
-        fs::path roi_path = fs::path(cfg.output_dir) / ("roi_" + std::to_string(i) + ".jpg");
-        double roi_save_t0 = now_ms();
-        cv::imwrite(roi_path.string(), roi);
-        roi_save_total_ms += now_ms() - roi_save_t0;
-        std::cout << "saved roi: " << roi_path.string() << " shape=" << roi.cols << "x" << roi.rows << std::endl;
+        std::vector<Detection> kept = do_nms(decoded, cfg.iou_thresh);
+        for (auto& d : kept) {
+            restore_to_original(d, lb, img.cols, img.rows);
+        }
+        rknn_outputs_release(det_ctx, det_io.n_output, det_outputs.data());
+        double det_postprocess_ms = now_ms() - det_post_t0;
+
+        cv::Mat canvas = img.clone();
+        double rec_total_ms = 0.0;
+        double roi_crop_total_ms = 0.0;
+        double draw_total_ms = 0.0;
+        double roi_save_total_ms = 0.0;
+
+        for (size_t i = 0; i < kept.size(); ++i) {
+            Detection& d = kept[i];
+            double roi_crop_t0 = now_ms();
+            cv::Mat roi = four_point_transform(img, d.landmarks);
+            if (roi.empty()) {
+                std::cout << "roi empty, skip recognition" << std::endl;
+                continue;
+            }
+            if (d.cls == 1) {
+                roi = get_split_merge(roi);
+            }
+            roi_crop_total_ms += now_ms() - roi_crop_t0;
+
+            double rec_t0 = now_ms();
+            RecResult rr = recognize_plate(rec_ctx, roi, char_table);
+            double rec_ms = now_ms() - rec_t0;
+            rec_total_ms += rec_ms;
+
+            std::cout << "plate[" << i << "]: " << rr.plate_no << " color=" << rr.plate_color
+                      << " rec_time=" << rec_ms << " ms score=" << d.score << std::endl;
+
+            double draw_t0 = now_ms();
+            cv::rectangle(canvas, cv::Point(static_cast<int>(d.x1), static_cast<int>(d.y1)),
+                          cv::Point(static_cast<int>(d.x2), static_cast<int>(d.y2)), cv::Scalar(255, 255, 0), 2);
+            for (int k = 0; k < 4; ++k) {
+                cv::circle(canvas,
+                           cv::Point(static_cast<int>(d.landmarks[k * 2]), static_cast<int>(d.landmarks[k * 2 + 1])),
+                           5, colors[k], -1);
+            }
+
+            std::string label = rr.plate_no + " " + rr.plate_color;
+            int text_x = static_cast<int>(d.x1);
+            int text_y = std::max(35, static_cast<int>(d.y1) - 10);
+            if (ft2) {
+                ft2->putText(canvas, label, cv::Point(text_x, text_y), 28, cv::Scalar(0, 255, 0), -1, cv::LINE_AA, true);
+            } else {
+                cv::putText(
+                    canvas, label, cv::Point(text_x, text_y), cv::FONT_HERSHEY_SIMPLEX, 0.7, cv::Scalar(0, 255, 0), 2);
+            }
+            draw_total_ms += now_ms() - draw_t0;
+
+            fs::path roi_path = fs::path(cfg.output_dir) / (stem + "_roi_" + std::to_string(i) + ".jpg");
+            double roi_save_t0 = now_ms();
+            cv::imwrite(roi_path.string(), roi);
+            roi_save_total_ms += now_ms() - roi_save_t0;
+        }
+
+        fs::path result_path = fs::path(cfg.output_dir) / (stem + "_detect_result.jpg");
+        double result_save_t0 = now_ms();
+        cv::imwrite(result_path.string(), canvas);
+        double result_save_ms = now_ms() - result_save_t0;
+        double image_total_no_load_ms = now_ms() - image_total_t0;
+
+        std::cout << "det count after nms: " << kept.size() << std::endl;
+        std::cout << "timing(ms)"
+                  << " read=" << read_image_ms
+                  << " pre=" << det_preprocess_ms
+                  << " input_set=" << det_input_set_ms
+                  << " det=" << det_ms
+                  << " output_get=" << det_output_get_ms
+                  << " post=" << det_postprocess_ms
+                  << " roi_crop=" << roi_crop_total_ms
+                  << " rec=" << rec_total_ms
+                  << " draw=" << draw_total_ms
+                  << " roi_save=" << roi_save_total_ms
+                  << " result_save=" << result_save_ms
+                  << " total=" << image_total_no_load_ms
+                  << std::endl;
+        std::cout << "saved result: " << result_path.string() << std::endl;
     }
 
-    fs::path result_path = fs::path(cfg.output_dir) / "detect_result.jpg";
-    double result_save_t0 = now_ms();
-    cv::imwrite(result_path.string(), canvas);
-    double result_save_ms = now_ms() - result_save_t0;
-    double image_total_no_load_ms = now_ms() - image_total_t0;
     double app_total_with_load_ms = now_ms() - app_t0;
 
-    std::cout << "========== timing ==========" << std::endl;
+    std::cout << "========== summary ==========" << std::endl;
     std::cout << "model load det:      " << det_model_load_ms << " ms" << std::endl;
     std::cout << "model load rec:      " << rec_model_load_ms << " ms" << std::endl;
-    std::cout << "read image:          " << read_image_ms << " ms" << std::endl;
-    std::cout << "detect preprocess:   " << det_preprocess_ms << " ms" << std::endl;
-    std::cout << "det inputs set:      " << det_input_set_ms << " ms" << std::endl;
-    std::cout << "det run:             " << det_ms << " ms" << std::endl;
-    std::cout << "det outputs get:     " << det_output_get_ms << " ms" << std::endl;
-    std::cout << "detect postprocess:  " << det_postprocess_ms << " ms" << std::endl;
-    std::cout << "roi crop total:      " << roi_crop_total_ms << " ms" << std::endl;
-    std::cout << "rec total:           " << rec_total_ms << " ms" << std::endl;
-    std::cout << "draw total:          " << draw_total_ms << " ms" << std::endl;
-    std::cout << "roi save total:      " << roi_save_total_ms << " ms" << std::endl;
-    std::cout << "result save:         " << result_save_ms << " ms" << std::endl;
-    std::cout << "image total no load: " << image_total_no_load_ms << " ms" << std::endl;
     std::cout << "app total with load: " << app_total_with_load_ms << " ms" << std::endl;
     std::cout << "============================" << std::endl;
-    std::cout << "saved result: " << result_path.string() << std::endl;
 
     rknn_destroy(det_ctx);
     rknn_destroy(rec_ctx);
